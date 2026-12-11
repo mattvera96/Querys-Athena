@@ -1,0 +1,100 @@
+WITH BASE_ACTIVA_CAMPANA_MUNDIAL AS (
+    SELECT 
+        cod_persona,
+        cant_obj_trx_tc,
+        cant_obj_trx_td,
+        cant_obj_trx_ps,
+        fc_obj_gasto_tc,
+        fc_obj_gasto_td,
+        cant_obj_trx_nfc,
+        fc_obj_monto_ahp,
+        fc_obj_monto_cda,
+        fc_obj_monto_cash_in,
+        cant_obj_trx_tc_cuotas,
+        cant_cluster_obj_trx_tc,
+        cant_cluster_obj_trx_td,
+        cant_cluster_obj_trx_ps,
+        fc_cluster_obj_gasto_tc,
+        fc_cluster_obj_gasto_td,
+        cant_cluster_obj_trx_nfc,
+        fc_cluster_obj_monto_ahp,
+        fc_cluster_obj_monto_cda,
+        fc_cluster_obj_monto_cash_in,
+        cant_cluster_obj_trx_tc_cuotas
+    FROM "ueno_common"."dim_loyalty_desafio_mundial"
+),
+
+UNIVERSO_PERSONAS AS (
+    WITH ba_personas_nrt AS (
+        SELECT DISTINCT
+            cod_persona,
+            CAST(fec_modificacion AS TIMESTAMP) AS fec_modificacion,
+            tipo,
+            date(substring(fec_insercion,1,10)) as fec_insercion,
+            partition_date
+        FROM "AwsDataCatalog"."ueno_staging"."ueno_bankitti_ba_personas"
+        WHERE partition_date = (SELECT MAX(partition_date) FROM "AwsDataCatalog"."ueno_staging"."ueno_bankitti_ba_personas")
+        and UPPER(tipo)='F'
+        
+        UNION ALL
+        
+        SELECT DISTINCT
+            cod_persona,
+            fec_modificacion,
+            tipo,
+            date(fec_insercion) as fec_insercion ,
+            CAST(DATE(fec_modificacion) AS VARCHAR) AS partition_date
+        FROM "AwsDataCatalog"."ueno_staging"."ueno_bankitti_ba_personas_v2_nrt"
+          WHERE UPPER(tipo)='F'
+    ),
+    ba_persona_nrt_rank AS (
+        SELECT
+            *,
+            ROW_NUMBER() OVER (PARTITION BY cod_persona ORDER BY fec_modificacion DESC) AS ranking_per
+        FROM ba_personas_nrt
+    )
+    SELECT DISTINCT
+        CAST(cod_persona AS BIGINT) AS cod_persona,
+        tipo AS tipo_persona,
+        date(fec_insercion) as fec_insercion,
+        fec_modificacion
+    FROM ba_persona_nrt_rank
+    WHERE ranking_per = 1
+)
+
+SELECT 
+    P.cod_persona,
+    -- ASIGNACIÓN DE METAS
+    COALESCE(m.cant_obj_trx_tc, 3) AS cant_obj_trx_tc,
+    COALESCE(m.cant_obj_trx_td, 3) AS cant_obj_trx_td,
+    COALESCE(m.cant_obj_trx_ps, 2) AS cant_obj_trx_ps,
+    COALESCE(m.fc_obj_gasto_tc, 80000) AS fc_obj_gasto_tc,
+    COALESCE(m.fc_obj_gasto_td, 60000) AS fc_obj_gasto_td,
+    COALESCE(m.cant_obj_trx_nfc, 3) AS cant_obj_trx_nfc,
+    COALESCE(m.fc_obj_monto_ahp, 30000) AS fc_obj_monto_ahp,
+    COALESCE(m.fc_obj_monto_cda, 5000000) AS fc_obj_monto_cda,
+    COALESCE(m.fc_obj_monto_cash_in, 200000) AS fc_obj_monto_cash_in,
+    COALESCE(m.cant_obj_trx_tc_cuotas, 2) AS cant_obj_trx_tc_cuotas,
+
+    -- ASIGNACIÓN DE CLUSTERS
+    COALESCE(m.cant_cluster_obj_trx_tc, 0) AS cant_cluster_obj_trx_tc,
+    COALESCE(m.cant_cluster_obj_trx_td, 0) AS cant_cluster_obj_trx_td,
+    COALESCE(m.cant_cluster_obj_trx_ps, 0) AS cant_cluster_obj_trx_ps,
+    COALESCE(m.fc_cluster_obj_gasto_tc, 0) AS fc_cluster_obj_gasto_tc,
+    COALESCE(m.fc_cluster_obj_gasto_td, 0) AS fc_cluster_obj_gasto_td,
+    COALESCE(m.cant_cluster_obj_trx_nfc, 0) AS cant_cluster_obj_trx_nfc,
+    COALESCE(m.fc_cluster_obj_monto_ahp, 0) AS fc_cluster_obj_monto_ahp,
+    COALESCE(m.fc_cluster_obj_monto_cda, 0) AS fc_cluster_obj_monto_cda,
+    COALESCE(m.fc_cluster_obj_monto_cash_in, 0) AS fc_cluster_obj_monto_cash_in,
+    COALESCE(m.cant_cluster_obj_trx_tc_cuotas, 0) AS cant_cluster_obj_trx_tc_cuotas,
+    CASE 
+        WHEN DATE(p.fec_insercion) >= DATE '2026-01-01' AND m.cant_obj_trx_tc IS NULL THEN 'NUEVO'
+        WHEN m.cant_obj_trx_tc IS NULL THEN 'REACTIVADO'
+        ELSE 'ACTIVO' 
+    END AS SEGMENTO_RETO
+
+FROM UNIVERSO_PERSONAS p
+LEFT JOIN BASE_ACTIVA_CAMPANA_MUNDIAL m 
+    ON cast(p.cod_persona as varchar) = m.cod_persona
+WHERE CAST(P.COD_PERSONA AS VARCHAR) IN('690695','563979','779972','1076665','1606525','1262556','707066','686642','709212','853977','1543932','1873815','416959','463650','9469213','1873815','1543932','9469213','8193667') 
+    

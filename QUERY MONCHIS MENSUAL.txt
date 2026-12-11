@@ -1,0 +1,180 @@
+WITH
+ REINTEGRO_BASE AS (  
+            SELECT  DATE(DATE_TRUNC('MONTH',COALESCE((f.ts_fecha_reintegro  - INTERVAL '3' HOUR ),(f.ts_fecha_compra  - INTERVAL '3' HOUR )) ) )  Periodo
+                   ,COALESCE((f.ts_fecha_reintegro  - INTERVAL '3' HOUR ),(f.ts_fecha_compra   - INTERVAL '3' HOUR  )) ts_fecha_reintegro
+                   ,f.ts_fecha_compra
+                   ,f.id_operacion
+                   ,f.cod_persona 
+                   ,f.desc_medio_pago
+                   ,f.cod_comercio
+                   ,f.cod_nivel_loyalty
+                   ,CAST( f.fc_monto_reintegro_lc AS bigint) fc_monto_reintegro_lc
+                   ,CASE WHEN f.fc_monto_acumulado_post_reintegro_lc >= f.fc_monto_limite_reintegro_lc THEN f.cod_persona  ELSE NULL END cliente_llego_a_tope
+                   ,CASE WHEN f.fc_monto_acumulado_post_reintegro_lc >= f.fc_monto_limite_reintegro_lc THEN 
+                    COALESCE((f.ts_fecha_reintegro  - INTERVAL '3' HOUR ),(f.ts_fecha_compra   - INTERVAL '3' HOUR  )) 
+                    ELSE NULL END fecha_tope_reintegro
+                   ,f.desc_tipo_fuente
+            FROM ueno_common.fact_ben_reintegro F 
+            WHERE 1=1
+            and UPPER(desc_categoria_promocion) LIKE ('%MONCHIS%') 
+            AND COALESCE((f.ts_fecha_reintegro  - INTERVAL '3' HOUR ),(f.ts_fecha_compra  - INTERVAL '3' HOUR  ))  >= DATE '2024-01-01'
+            AND DATE(partition_date)>=DATE '2024-01-01'
+            and flag_reversado = false ),
+NIVEL_MAX AS (
+            SELECT periodo
+                 ,cod_persona
+                 ,max(cast(cod_nivel_loyalty as int)) as nivel
+            FROM     REINTEGRO_BASE
+            GROUP BY 1,2
+),        
+REINTEGRO_FINAL AS (
+            SELECT r.periodo
+                   ,ts_fecha_reintegro
+                   ,ts_fecha_compra
+                   ,id_operacion
+                   ,r.cod_persona 
+                   ,desc_medio_pago
+                   ,cod_comercio
+                   ,cod_nivel_loyalty --codigo_nivel_fact_reintegro
+                   ,nivel
+                   ,fc_monto_reintegro_lc
+                   ,cliente_llego_a_tope
+                   ,fecha_tope_reintegro
+                   ,desc_tipo_fuente
+                   ,CASE WHEN (ROW_NUMBER() OVER(PARTITION BY R.periodo,R.cod_persona ORDER BY ts_fecha_reintegro ASC)) = 1 THEN 1 ELSE 0 END clientes_compradores_mes
+                   ,CASE WHEN (ROW_NUMBER() OVER(PARTITION BY R.periodo,desc_medio_pago,R.cod_persona ORDER BY ts_fecha_reintegro ASC)) = 1 THEN 1 ELSE 0 END clientes_compradores_mes_medio_pago
+                   ,CASE WHEN (ROW_NUMBER() OVER(PARTITION BY R.periodo,cliente_llego_a_tope ORDER BY ts_fecha_reintegro ASC)) = 1 THEN 1 ELSE 0 END cliente_llego_a_tope_total
+                   ,CASE WHEN (ROW_NUMBER() OVER(PARTITION BY R.periodo,R.cod_persona,NIVEL ORDER BY ts_fecha_reintegro ASC)) = 1 THEN 1 ELSE 0 END clientes_compradores_mes_nivel
+                  ,CASE WHEN  (ROW_NUMBER() OVER(PARTITION BY R.periodo,cliente_llego_a_tope,NIVEL ORDER BY ts_fecha_reintegro ASC)) = 1 THEN 1 ELSE 0 END  cliente_llego_a_tope_por_nivel
+                  ,'1-MONCHIS' AS BRAND
+                  , 'REINTEGRO' AS TIPO_MOV
+             FROM REINTEGRO_BASE R 
+            LEFT JOIN NIVEL_MAX N ON R.periodo = N.periodo AND R.COD_PERSONA = N.COD_PERSONA 
+),
+TRX_TC AS (
+         SELECT
+            CAST(DATE_TRUNC('month', DATE(SUBSTRING(fec_operacion,1,10))) AS DATE) as periodo,
+            DATE(SUBSTRING(fec_operacion, 1, 10)) AS date_dt,
+            nro_comprobante,
+            cod_comercio AS commerce_code,
+            nom_comercio AS commerce_name,
+            cod_autorizacion,
+            CAST(SPLIT(A.imp_mon_movimiento, ',') [ 1 ] AS INT) fc_monto_transaccion_lc,
+            CASE WHEN a.nro_cuenta <> a.cta_externa THEN a.cta_externa ELSE a.nro_cuenta END nro_cuenta,
+            CASE WHEN a.nro_cuenta <> a.cta_externa THEN 'TD' ELSE 'TC' END tipo_tarjeta,
+            cod_ica_adquiriente,
+            mcc, 
+            c.cod_persona,
+            case when upper(nom_comercio) like '%MONCHIS%' THEN '1-MONCHIS'
+                 when upper(nom_comercio) like '%PEDIDOS%' THEN '2-PEDIDOSYA'
+            ELSE nom_comercio END AS BRAND,
+             'TRANSACCION' AS TIPO_MOV
+        FROM ueno_staging.ueno_tarjetas_ah_con_dia_det A
+         JOIN ueno_staging.ueno_bankitti_ge_cta_clientes c ON A.nro_cuenta = c.NRO_CUENTA AND c.partition_date='2025-09-08' AND c.RELACION = 'P'
+        WHERE
+            DATE(SUBSTRING(fec_operacion, 1, 10)) BETWEEN DATE '2025-01-01' AND current_date 
+            AND cod_ica_adquiriente IN ('34038', '1863')
+            AND des_movimiento NOT IN ('ADELANTO DE EFECTIVO', 'RETIRO EN EFECTIVO')
+            and (upper(nom_comercio) like '%MONCHIS%' or upper(nom_comercio) like '%PEDIDOS%')
+            AND a.nro_cuenta = a.cta_externa
+            AND MCC IN ('5814','5399')),
+CLIENTES_TOPE AS (
+    SELECT 
+        r.periodo,
+        r.cod_persona,
+        MIN(r.fecha_tope_reintegro) as fecha_tope, -- Usamos MIN para asegurar una sola fecha de tope por cliente/periodo
+        MAX(CASE WHEN t.date_dt > r.fecha_tope_reintegro THEN 1 ELSE 0 END) AS sigue_comprando,
+        MAX(CASE WHEN t.date_dt > r.fecha_tope_reintegro AND t.brand='1-MONCHIS' THEN 1 ELSE 0 END) AS compra_monchis_post,
+        MAX(CASE WHEN t.date_dt > r.fecha_tope_reintegro AND t.brand='2-PEDIDOSYA' THEN 1 ELSE 0 END) AS compra_peya_post
+    FROM REINTEGRO_BASE r
+    LEFT JOIN TRX_TC t
+      ON r.cod_persona = t.cod_persona
+     AND r.periodo = t.periodo
+    WHERE r.cliente_llego_a_tope IS NOT NULL
+    GROUP BY 1,2
+),
+
+ANALISIS_POST_TOPE AS (
+    SELECT
+        periodo,
+        COUNT(DISTINCT cod_persona) AS total_clientes_que_llegaron_al_tope,
+        COUNT(DISTINCT CASE WHEN sigue_comprando = 1 THEN cod_persona END) AS clientes_que_siguen_comprando,
+        COUNT(DISTINCT CASE WHEN compra_monchis_post = 1 THEN cod_persona END) AS clientes_compran_monchis_post_tope,
+        -- Clientes que compran en PEYA pero NO en MONCHIS después de llegar al tope
+        COUNT(DISTINCT CASE WHEN compra_peya_post = 1 AND compra_monchis_post = 0 THEN cod_persona END) AS clientes_que_migran_a_peya
+    FROM CLIENTES_TOPE
+    GROUP BY 1
+),
+
+DATOS_COMBINADOS AS (
+    SELECT
+        periodo,
+        ts_fecha_reintegro,
+        cod_persona,
+        id_operacion,
+        nivel,
+        desc_medio_pago,
+        fc_monto_reintegro_lc,
+        0 AS fc_monto_transaccion_lc, -- Columna de relleno
+        clientes_compradores_mes,
+        clientes_compradores_mes_medio_pago,
+        cliente_llego_a_tope_total,
+        clientes_compradores_mes_nivel,
+        cliente_llego_a_tope_por_nivel,
+        BRAND,
+        TIPO_MOV
+    FROM REINTEGRO_FINAL
+
+    UNION ALL
+
+    SELECT
+        periodo,
+        date_dt,
+        cod_persona,
+        nro_comprobante,
+         NULL AS nivel,
+        tipo_tarjeta AS desc_medio_pago ,
+        0 AS fc_monto_reintegro_lc,
+        fc_monto_transaccion_lc,
+        0 AS clientes_compradores_mes,
+        0 AS clientes_compradores_mes_medio_pago,
+        0 AS cliente_llego_a_tope_total,
+        0 AS clientes_compradores_mes_nivel,
+        0 AS cliente_llego_a_tope_por_nivel,
+         BRAND,
+        TIPO_MOV
+    FROM TRX_TC
+),       
+RESULTADO AS (
+    SELECT
+         periodo
+        ,nivel
+        ,BRAND
+        ,TIPO_MOV
+        ,sum(case when TIPO_MOV = 'REINTEGRO' then clientes_compradores_mes end) clientes_compradores_mes 
+        ,sum(case when TIPO_MOV = 'REINTEGRO' then clientes_compradores_mes_medio_pago end) clientes_compradores_mes_medio_pago 
+        ,sum(case when TIPO_MOV = 'REINTEGRO' then fc_monto_reintegro_lc end) fc_monto_reintegro_lc 
+        ,COUNT(DISTINCT CASE WHEN TIPO_MOV ='REINTEGRO' THEN id_operacion END) AS transaccion_reintegro
+        ,SUM(clientes_compradores_mes_nivel) clientes_compradores_mes_nivel
+        ,sum(cliente_llego_a_tope_total)cliente_llego_a_tope_total
+        ,sum(cliente_llego_a_tope_por_nivel)cliente_llego_a_tope_por_nivel
+        ----ACA LOS CALCULOS QUE VIENEN DE TRANSACCION
+        ,SUM(fc_monto_transaccion_lc) AS VENTA
+        ,COUNT(DISTINCT CASE WHEN TIPO_MOV = 'TRANSACCION' THEN cod_persona END) AS CLIENTES
+        ,COUNT(DISTINCT CASE WHEN TIPO_MOV = 'TRANSACCION' THEN id_operacion END) AS TRX
+        ,TRY(SUM(fc_monto_transaccion_lc) / COUNT(DISTINCT CASE WHEN TIPO_MOV = 'TRANSACCION' THEN id_operacion END)) AS TKT_PROM
+        ,TRY(SUM(fc_monto_transaccion_lc) / COUNT(DISTINCT CASE WHEN TIPO_MOV = 'TRANSACCION' THEN cod_persona END)) AS EXPENDING
+      --  ,CAST(COUNT(DISTINCT CASE WHEN TIPO_MOV = 'TRANSACCION' THEN id_operacion END)  AS DOUBLE) / COUNT(DISTINCT CASE WHEN TIPO_MOV = 'TRANSACCION' THEN cod_persona END) AS TRX_CLIENTE  
+    FROM DATOS_COMBINADOS
+    GROUP BY 1, 2,3,4
+--ORDER BY 1, 2,3,4
+)
+SELECT
+    r.*, -- Seleccionamos todas las columnas del resultado principal
+    a.total_clientes_que_llegaron_al_tope,
+    a.clientes_que_siguen_comprando,
+    a.clientes_compran_monchis_post_tope,
+    a.clientes_que_migran_a_peya
+FROM RESULTADO r
+LEFT JOIN ANALISIS_POST_TOPE a ON r.periodo = a.periodo
+ORDER BY r.periodo, r.nivel, r.BRAND, r.TIPO_MOV

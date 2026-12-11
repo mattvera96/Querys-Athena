@@ -1,0 +1,125 @@
+WITH promotion_base AS (
+  SELECT 
+    json_parse(payload) AS p,
+    partition_date,
+    json_extract_scalar(payload, '$.id') AS promotion_id,
+    json_extract_scalar(payload, '$.configuration.attachment.target') AS attachment_target,
+    json_extract(payload, '$.configuration.attachment.included_ids') AS included_ids,
+    TRY(CAST(json_extract_scalar(payload, '$.updated_at') AS TIMESTAMP)) AS updated_at,
+    CAST(json_extract_scalar(payload, '$.is_active') AS boolean) AS is_active
+  FROM ueno_staging.ueno_beneficios_promotions
+  WHERE CAST(json_extract_scalar(payload, '$.is_active') AS boolean) = true
+    AND date (partition_date) BETWEEN DATE('2025-06-01') AND DATE('2025-06-30')
+),
+promotion_duplicado AS (
+  SELECT *,
+    ROW_NUMBER() OVER (
+      PARTITION BY promotion_id 
+      ORDER BY partition_date DESC, updated_at DESC
+    ) AS ultima_version
+  FROM promotion_base
+),
+dedup_stores AS (
+  SELECT 
+    json_extract_scalar(payload, '$.id') AS store_id,
+    json_extract_scalar(payload, '$.brandId') AS brand_id,
+    json_extract_scalar(payload, '$.processorId') AS processorId,
+    CAST(json_extract_scalar(payload, '$.active') AS boolean) AS flag_activo,
+    ROW_NUMBER() OVER (
+      PARTITION BY json_extract_scalar(payload, '$.id') 
+      ORDER BY partition_date DESC
+    ) AS r_num
+  FROM ueno_staging.ueno_beneficios_stores
+),
+promotion_store AS (
+  SELECT
+    promotion_id,
+    json_extract_scalar(id, '$') AS store_id,
+    partition_date,
+    p AS data
+  FROM promotion_duplicado
+  CROSS JOIN UNNEST(CAST(included_ids AS ARRAY<JSON>)) AS t(id)
+  WHERE ultima_version = 1
+    AND attachment_target = 'STORE'
+    AND json_extract_scalar(id, '$') IS NOT NULL
+),
+promotion_brand_store AS (
+  SELECT
+    pd.promotion_id,
+    ds.store_id,
+    pd.partition_date,
+    pd.p AS data
+  FROM promotion_duplicado pd
+  CROSS JOIN UNNEST(CAST(included_ids AS ARRAY<JSON>)) AS t(id)
+  LEFT JOIN dedup_stores ds
+    ON json_extract_scalar(id, '$') = ds.brand_id AND ds.r_num = 1
+  WHERE pd.ultima_version = 1
+    AND pd.attachment_target = 'STORE_BRAND'
+    AND json_extract_scalar(id, '$') IS NOT NULL
+)
+SELECT * FROM promotion_store
+UNION ALL
+SELECT * FROM promotion_brand_store;
+
+----------------------------------------------------------------------------------------------------
+with  promotion_duplicado AS (
+  SELECT 
+    json_parse(payload) AS p,
+    partition_date,
+    json_extract_scalar(payload, '$.id') AS promotion_id,
+    TRY(CAST(json_extract_scalar(payload, '$.updated_at') AS TIMESTAMP)) AS updated_at,
+    ROW_NUMBER() OVER (
+      PARTITION BY json_extract_scalar(payload, '$.id') 
+      ORDER BY partition_date DESC, 
+               TRY(CAST(json_extract_scalar(payload, '$.updated_at') AS TIMESTAMP)) DESC
+    ) AS ultima_version
+  FROM ueno_staging.ueno_beneficios_promotions
+  WHERE CAST(json_extract_scalar(payload, '$.is_active') AS boolean) = true
+),
+ dedup_stores AS (
+    select 
+        json_extract_scalar(payload, '$.id') as store_id,
+        json_extract_scalar(payload, '$.brandId') AS brand_id,
+        json_extract_scalar(payload, '$.processorId') AS processorId,
+        cast(json_extract_scalar(payload, '$.active') as boolean) AS flag_activo
+        , ROW_NUMBER() OVER (
+            PARTITION BY json_extract_scalar(payload, '$.id') 
+            ORDER BY partition_date DESC
+        ) AS r_num
+    FROM 
+        ueno_staging.ueno_beneficios_stores
+),
+promotion_store AS (
+  SELECT
+    json_extract_scalar(p, '$.id') AS promotion_id,
+  CASE WHEN json_extract_scalar(p, '$.configuration.attachment.target') = 'STORE' THEN json_extract_scalar(id, '$') ELSE NULL END AS store_id,
+    partition_date,
+    p as data
+   --ROW_NUMBER() OVER (PARTITION BY json_extract_scalar(p, '$.id'),json_extract_scalar(id, '$'),json_extract_scalar(id, '$')  ORDER BY partition_date DESC ) AS r_num
+  FROM promotion_duplicado
+  CROSS JOIN UNNEST(CAST(json_extract(p, '$.configuration.attachment.included_ids') AS ARRAY<JSON>)) AS t(id)
+  where ultima_version=1 
+  and date(partition_date) between date('2025-06-01') and date('2025-06-30')
+   and CAST(json_extract_scalar(p, '$.is_active') AS boolean) = true -- and DATE(SUBSTRING(json_extract_scalar(range, '$.startDate'), 1, 10)) between date('2025-06-01') and date('2025-06-30') 
+   and   CASE WHEN json_extract_scalar(p, '$.configuration.attachment.target') = 'STORE' THEN json_extract_scalar(id, '$') ELSE NULL END is not null
+   ),
+ promotion_brand_store as (
+  SELECT
+    json_extract_scalar(p, '$.id') AS promotion_id,
+    b.store_id,
+    partition_date,
+    p as data
+   --ROW_NUMBER() OVER (PARTITION BY json_extract_scalar(p, '$.id'),json_extract_scalar(id, '$'),json_extract_scalar(id, '$')  ORDER BY partition_date DESC ) AS r_num
+  FROM promotion_duplicado 
+  CROSS JOIN UNNEST(CAST(json_extract(p, '$.configuration.attachment.included_ids') AS ARRAY<JSON>)) AS t(id)
+  left join dedup_stores b on json_extract_scalar(id, '$')=b.brand_id and r_num = 1
+  where ultima_version=1 
+  and date(partition_date) between date('2025-06-01') and date('2025-06-30')
+   and CAST(json_extract_scalar(p, '$.is_active') AS boolean) = true -- and DATE(SUBSTRING(json_extract_scalar(range, '$.startDate'), 1, 10)) between date('2025-06-01') and date('2025-06-30') 
+   and   CASE WHEN json_extract_scalar(p, '$.configuration.attachment.target') = 'STORE_BRAND' THEN json_extract_scalar(id, '$') ELSE NULL END is not null
+ 
+ ) -- ,
+ 
+ select * from promotion_store
+ union all 
+ select * from promotion_brand_store

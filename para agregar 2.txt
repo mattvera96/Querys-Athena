@@ -1,0 +1,151 @@
+WITH fechas AS (
+  SELECT
+    date_trunc('month', CAST(max(partition_date) AS DATE)) AS max_periodo
+  FROM gv_staging.gv_bcp_crc_depositos_por_persona
+),
+params AS (
+  SELECT
+    substr(cast(date_trunc('month', date_add('month', -5, max_periodo)) AS varchar),1,7) AS p1,
+    substr(cast(date_trunc('month', date_add('month', -4, max_periodo)) AS varchar),1,7) AS p2,
+    substr(cast(date_trunc('month', date_add('month', -3, max_periodo)) AS varchar),1,7) AS p3,
+    substr(cast(date_trunc('month', date_add('month', -2, max_periodo)) AS varchar),1,7) AS p4,
+    substr(cast(date_trunc('month', date_add('month', -1, max_periodo)) AS varchar),1,7) AS p5,
+    substr(cast(max_periodo AS varchar),1,7) AS p6
+  FROM fechas
+),
+base AS (
+  SELECT
+    numerodocumento,
+    codtipodocumento,
+    substr(cast(date_trunc('month', CAST(partition_date AS DATE)) AS varchar),1,7) AS depos_periodo,
+    SUM(CAST(totaldepositossistema AS DOUBLE)) AS depos_total
+  FROM gv_staging.gv_bcp_crc_depositos_por_persona
+  WHERE CAST(partition_date AS DATE) >= (
+    SELECT date_trunc('month', date_add('month', -5, max_periodo)) FROM fechas
+  )
+  GROUP BY numerodocumento, codtipodocumento, nombres, apellidos, substr(cast(date_trunc('month', CAST(partition_date AS DATE)) AS varchar),1,7)
+),
+pivot AS (
+  SELECT
+    b.numerodocumento,
+    b.codtipodocumento,
+    COALESCE(MAX(CASE WHEN b.depos_periodo = p.p1 THEN b.depos_total END), 0.0) AS depos_mes_1,
+    COALESCE(MAX(CASE WHEN b.depos_periodo = p.p2 THEN b.depos_total END), 0.0) AS depos_mes_2,
+    COALESCE(MAX(CASE WHEN b.depos_periodo = p.p3 THEN b.depos_total END), 0.0) AS depos_mes_3,
+    COALESCE(MAX(CASE WHEN b.depos_periodo = p.p4 THEN b.depos_total END), 0.0) AS depos_mes_4,
+    COALESCE(MAX(CASE WHEN b.depos_periodo = p.p5 THEN b.depos_total END), 0.0) AS depos_mes_5,
+    COALESCE(MAX(CASE WHEN b.depos_periodo = p.p6 THEN b.depos_total END), 0.0) AS depos_mes_6
+  FROM base b
+  CROSS JOIN params p
+  GROUP BY b.numerodocumento, b.codtipodocumento
+),
+PERSONAS AS (
+    SELECT DISTINCT
+        NRO_DOCUMENTO,
+        COD_PERSONA,
+        NOMBRE_COMPLETO,
+        DESC_TIPO_PERSONA
+    FROM UENO_COMMON.DIM_PERSONA
+),
+FINAL AS (
+SELECT
+  numerodocumento,
+  codtipodocumento,
+  cast(depos_mes_1 as bigint) as depos_mes_1,
+  cast(depos_mes_2 as bigint) as depos_mes_2,
+  cast(depos_mes_3 as bigint) as depos_mes_3,
+  cast(depos_mes_4 as bigint) as depos_mes_4,
+  cast(depos_mes_5 as bigint) as depos_mes_5,
+  cast(depos_mes_6 as bigint) as depos_mes_6,
+  -- Promedio 6M (solo sobre valores > 0)
+  CASE
+    WHEN (
+      (CASE WHEN depos_mes_1 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_2 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_3 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_4 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_5 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_6 > 0 THEN 1 ELSE 0 END)
+    ) > 0
+    THEN (
+      depos_mes_1 + depos_mes_2 + depos_mes_3 + depos_mes_4 + depos_mes_5 + depos_mes_6
+    ) / (
+      (CASE WHEN depos_mes_1 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_2 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_3 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_4 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_5 > 0 THEN 1 ELSE 0 END) +
+      (CASE WHEN depos_mes_6 > 0 THEN 1 ELSE 0 END)
+    )
+    ELSE 0
+  END AS depos_promedio_6m,
+  -- Tendencia lineal (pendiente 6M)
+  (
+    (6 * (1*depos_mes_1 + 2*depos_mes_2 + 3*depos_mes_3 + 4*depos_mes_4 + 5*depos_mes_5 + 6*depos_mes_6)
+     - 21 * (depos_mes_1 + depos_mes_2 + depos_mes_3 + depos_mes_4 + depos_mes_5 + depos_mes_6)
+    ) / 105.0
+  ) AS depos_tendencia_6m,
+  cod_persona
+FROM pivot
+INNER JOIN PERSONAS P ON numerodocumento=P.NRO_DOCUMENTO 
+WHERE 1=1
+AND P.COD_PERSONA IS NOT NULL
+--ORDER BY numerodocumento
+),
+FINAL_2 AS (
+SELECT COD_PERSONA ,
+SUM(depos_mes_4+depos_mes_5 +depos_mes_6)/3 as saldo_promedio_mensual
+FROM FINAL
+GROUP BY 1
+),
+ESTADISTICAS AS (
+    SELECT 
+        *,
+        APPROX_PERCENTILE(saldo_promedio_mensual, 0.05) OVER() AS Q1,
+        APPROX_PERCENTILE(saldo_promedio_mensual, 0.95) OVER() AS Q3
+    FROM FINAL_2
+),
+FILTRADO_OUTLIERS AS (
+    SELECT 
+        *,
+        (Q3 + 1.5 * (Q3 - Q1)) AS limite_superior_outlier --- filtramos outliers o valores atipicos para que el cluster sea lo mas real posible 
+    FROM ESTADISTICAS
+),
+
+RANKING_DINAMICO AS (
+    SELECT 
+        cod_persona,
+        saldo_promedio_mensual,
+        NTILE(10) OVER (ORDER BY saldo_promedio_mensual ASC) AS cluster_id --ACA DEFINO CUANTOS CLUSTER QUIERO
+    FROM FILTRADO_OUTLIERS
+    WHERE saldo_promedio_mensual <= limite_superior_outlier
+),
+    -- 2. Usuarios Outliers (Forzamos cluster 10)
+OUTLIERS_DETECTADOS AS (
+    SELECT 
+        cod_persona,
+        saldo_promedio_mensual,
+        11 AS cluster_id
+    FROM FILTRADO_OUTLIERS
+    WHERE saldo_promedio_mensual > limite_superior_outlier
+),
+  -- 3. Unión de ambos universos
+UNIVERSO_COMPLETO AS (
+  SELECT * FROM RANKING_DINAMICO
+  UNION ALL
+  SELECT * FROM OUTLIERS_DETECTADOS
+)
+       --- RESULTADO FINAL ---
+SELECT 
+    cluster_id,
+    '' AS etiqueta,
+    COUNT(*) AS cantidad_usuarios,
+    cast(MIN(saldo_promedio_mensual) as bigint) AS saldo_min_mensual,
+    cast(MAX(saldo_promedio_mensual) as bigint) AS saldo_max_mensual,
+    cast(AVG(saldo_promedio_mensual) as bigint) AS saldo_promedio_del_grupo
+FROM UNIVERSO_COMPLETO
+--where cod_persona =690695
+GROUP BY 1, 2
+
+ORDER BY cluster_id ASC
+

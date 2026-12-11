@@ -1,0 +1,170 @@
+with  
+ __dbt__cte__ep_hup_api_customers_batch as (
+with 
+    ueno_hup_api_customers_pre as (
+    select person_code as cod_persona,trim(gv_id) as gv_id ,createdat
+    from "AwsDataCatalog"."ueno_staging"."ueno_hup_api_customers" 
+) 
+, ueno_hup_api_customers_rank2 as (
+    select 
+        gv_id, 
+        max_by(trim(cod_persona), createdat) as cod_persona ,
+        max_by((createdat), createdat) as createdat
+    from ueno_hup_api_customers_pre
+    group by gv_id
+)
+    select distinct
+        cod_persona,
+        gv_id, 
+        createdat
+    from ueno_hup_api_customers_rank2
+),  
+__dbt__cte__ep_saldo_promedio_cah as (
+with  
+ueno_hup_api_customers as (
+    SELECT * 
+    FROM __dbt__cte__ep_hup_api_customers_batch
+)
+,dim_cotizaciones_usd as (        
+    SELECT dt_fecha, val_cotizacion
+    FROM "AwsDataCatalog"."ueno_common"."dim_cotizaciones_usd" 
+    WHERE -- dt_fecha = date('2025-10-09')
+    cod_moneda = 'USD'
+)
+/*CUENTAS ESTADO S - BLOQUEO SALDO - CON UNICA CAUSA EN GE_BLOQUEOS Y CAUSA 503 */
+-- caso 3 (hipotetico): bloque saldo con 1 causa -> (segundas oportunidades) y no tiene otra causa ni otro bloqueo en stk ca saldo -> suma
+,ge_bloqueos_unicos_503 as (
+            select nro_cuenta,fec_inicio, cod_causa, monto,tipo, observacion  
+            from "AwsDataCatalog"."ueno_staging"."ueno_bankitti_ge_bloqueos" --tenemos el campo cod_causa = 503, y
+            where partition_date = '2025-10-09'
+            and nro_cuenta not like '%/%'
+            and tipo = 'S' --bloqueo saldo
+            and cod_causa = '503' --segunda oportunidad
+            and nro_cuenta not in (     select nro_cuenta
+                                        from "AwsDataCatalog"."ueno_staging"."ueno_bankitti_ge_bloqueos" 
+                                        where partition_date = '2025-10-09'
+                                        group by 1
+                                        having count(*) > 1
+                                    ) --cuentas con + de una causa de bloqueo
+)  
+/*CAH*/
+, cuentas_cah_bloqueo_saldo as (
+    select 
+        s.cod_nro_cuenta, s.cod_modulo, s.cod_persona, s.cod_estado, s.desc_estado, s.cod_moneda, s.fc_saldo_neto, s.partition_date, b.*
+    from "AwsDataCatalog"."ueno_common"."stk_ca_saldo"   s
+    inner join ge_bloqueos_unicos_503 b on s.cod_nro_cuenta = cast(b.nro_cuenta as bigint) -- CAUSA UNICA Y CAUSA 503
+    where s.partition_date between  cast(date_add('day',-30,date('2025-10-09')) as varchar) 
+    and '2025-10-09'
+    and s.cod_estado = 'S' -- BLOQUEO SALDO
+    and desc_tipo_cliente = 'FISICA' 
+    and s.cod_persona = 690695
+)
+, cuentas_cah_normal_abierta as (
+    select 
+        s.cod_nro_cuenta, s.cod_modulo, s.cod_persona, s.cod_estado, s.desc_estado, s.cod_moneda, s.fc_saldo_neto, s.partition_date
+    from "AwsDataCatalog"."ueno_common"."stk_ca_saldo"  s
+    where s.partition_date between '2025-09-01' and '2025-12-31' 
+    and S.cod_estado in ('A','N')  --ABIERTA, NORMAL
+    and desc_tipo_cliente = 'FISICA' 
+    --and s.cod_persona = 690695
+), cuentas_cah_saldo as (
+    select 
+        cod_persona,
+        cod_nro_cuenta,
+        cod_modulo,
+        fc_saldo_neto,
+        cod_moneda,
+        cod_estado,
+        partition_date
+    from cuentas_cah_bloqueo_saldo
+    union all 
+    select 
+        cod_persona,
+        cod_nro_cuenta,
+        cod_modulo,
+        fc_saldo_neto,
+        cod_moneda,
+        cod_estado,
+        partition_date
+    from cuentas_cah_normal_abierta
+)
+,clientes_pre as (
+select 
+  s.partition_date,
+  gv_id, 
+  s.cod_persona,
+  sum(fc_saldo_neto) as fc_saldo_neto ,
+  sum(case when s.cod_moneda ='USD' then s.fc_saldo_neto * c.val_cotizacion else s.fc_saldo_neto end) fc_saldo_neto_gs
+from cuentas_cah_saldo s
+inner join ueno_hup_api_customers h on s.cod_persona = cast(h.cod_persona as bigint)
+left join dim_cotizaciones_usd c on s.partition_date = cast(c.dt_fecha as varchar) and s.cod_moneda = 'USD' 
+--and s.cod_persona =690695
+group by 1 , 2 , 3
+)
+, tabla as (
+select 
+    gv_id, 
+    cod_persona,
+    avg(fc_saldo_neto_gs) as saldo_promedio_mensual 
+from clientes_pre
+group by 1 ,2
+)
+select 
+*
+from tabla
+where saldo_promedio_mensual >= 0 --500.000
+), clientes as (
+    SELECT * 
+    FROM __dbt__cte__ep_saldo_promedio_cah
+),
+ESTADISTICAS AS (
+    SELECT 
+        *,
+        APPROX_PERCENTILE(saldo_promedio_mensual, 0.05) OVER() AS Q1,
+        APPROX_PERCENTILE(saldo_promedio_mensual, 0.95) OVER() AS Q3
+    FROM clientes
+),
+
+FILTRADO_OUTLIERS AS (
+    SELECT 
+        *,
+        (Q3 + 1.5 * (Q3 - Q1)) AS limite_superior_outlier --- filtramos outliers o valores atipicos para que el cluster sea lo mas real posible 
+    FROM ESTADISTICAS
+),
+
+RANKING_DINAMICO AS (
+    SELECT 
+        cod_persona,
+        saldo_promedio_mensual,
+        NTILE(10) OVER (ORDER BY saldo_promedio_mensual ASC) AS cluster_id --ACA DEFINO CUANTOS CLUSTER QUIERO
+    FROM FILTRADO_OUTLIERS
+    WHERE saldo_promedio_mensual <= limite_superior_outlier
+),
+    -- 2. Usuarios Outliers (Forzamos cluster 10)
+OUTLIERS_DETECTADOS AS (
+    SELECT 
+        cod_persona,
+        saldo_promedio_mensual,
+        11 AS cluster_id
+    FROM FILTRADO_OUTLIERS
+    WHERE saldo_promedio_mensual > limite_superior_outlier
+),
+  -- 3. Unión de ambos universos
+UNIVERSO_COMPLETO AS (
+  SELECT * FROM RANKING_DINAMICO
+  UNION ALL
+  SELECT * FROM OUTLIERS_DETECTADOS
+)
+       --- RESULTADO FINAL ---
+SELECT 
+    cluster_id,
+    '' AS etiqueta,
+    COUNT(*) AS cantidad_usuarios,
+    cast(MIN(saldo_promedio_mensual) as bigint) AS saldo_min_mensual,
+    cast(MAX(saldo_promedio_mensual) as bigint) AS saldo_max_mensual,
+    cast(AVG(saldo_promedio_mensual) as bigint) AS saldo_promedio_del_grupo
+FROM UNIVERSO_COMPLETO
+--where cod_persona =690695
+GROUP BY 1, 2
+
+ORDER BY cluster_id ASC
